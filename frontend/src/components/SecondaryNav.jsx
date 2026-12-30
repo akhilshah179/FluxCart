@@ -40,8 +40,8 @@ const SecondaryNav = ({ categories = [] }) => {
               <RotateCcw size={15} /> Buy Again
             </Link>
 
-            <Link to="/gift-cards" className="sec-nav-item">
-              <Gift size={15} /> Gift Cards
+            <Link to="/referrals" className="sec-nav-item">
+              <Gift size={15} /> Refer & Earn
             </Link>
 
             <Link to="/best-sellers" className="sec-nav-item">

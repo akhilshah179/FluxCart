@@ -1,10 +1,10 @@
+import json
+from typing import List
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import and_, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from sqlalchemy import func, and_
-from sqlalchemy.orm import joinedload
-from typing import List
-import json
+from sqlalchemy.orm import joinedload, selectinload
 
 from ..database import get_db
 from ..models import db_models, schemas
@@ -14,9 +14,11 @@ from .auth import get_current_user
 router = APIRouter(prefix="/user", tags=["user"])
 users_me_router = APIRouter(prefix="/users", tags=["users"])
 
+
 @router.get("/profile", response_model=schemas.UserResponse)
 async def get_profile(user: db_models.User = Depends(get_current_user)):
     return user
+
 
 @users_me_router.get("/me", response_model=schemas.UserResponse)
 async def get_me(user: db_models.User = Depends(get_current_user)):
@@ -25,10 +27,11 @@ async def get_me(user: db_models.User = Depends(get_current_user)):
 
 @router.get("/recommendations", response_model=List[schemas.ProductResponse])
 async def get_recommendations(
+    limit: int = 12,
     db: AsyncSession = Depends(get_db),
-    user: db_models.User = Depends(get_current_user)
+    user: db_models.User = Depends(get_current_user),
 ):
-    return await recommendation_engine.get_recommendations(db, user.id)
+    return await recommendation_engine.get_recommendations(db, user.id, limit=min(max(limit, 1), 30))
 
 
 @router.get("/orders/{user_id}")
@@ -37,26 +40,20 @@ async def get_orders(
     db: AsyncSession = Depends(get_db),
     user: db_models.User = Depends(get_current_user),
 ):
-    if user.id != user_id:
+    if user.id != user_id and user.role != db_models.UserRole.ADMIN:
         raise HTTPException(status_code=403, detail="Access denied")
 
-    result = await db.execute(
+    orders = (await db.execute(
         select(db_models.Order)
+        .options(selectinload(db_models.Order.items).selectinload(db_models.OrderItem.product))
         .where(db_models.Order.user_id == user_id)
         .order_by(db_models.Order.created_at.desc())
-    )
-    orders = result.scalars().all()
+    )).scalars().all()
 
-    output = []
-    for order in orders:
-        items_result = await db.execute(
-            select(db_models.OrderItem)
-            .options(joinedload(db_models.OrderItem.product))
-            .where(db_models.OrderItem.order_id == order.id)
-        )
-        items = items_result.scalars().all()
-        output.append({
+    return [
+        {
             "order_id": order.id,
+            "order_number": order.order_number,
             "total_amount": order.total_amount,
             "status": order.status.value if order.status else "processing",
             "created_at": order.created_at.isoformat(),
@@ -68,10 +65,11 @@ async def get_orders(
                     "quantity": item.quantity,
                     "price": item.price_at_time,
                 }
-                for item in items
+                for item in order.items
             ],
-        })
-    return output
+        }
+        for order in orders
+    ]
 
 
 @router.get("/analytics/{user_id}")
@@ -80,10 +78,9 @@ async def get_user_analytics(
     db: AsyncSession = Depends(get_db),
     user: db_models.User = Depends(get_current_user),
 ):
-    if user.id != user_id:
+    if user.id != user_id and user.role != db_models.UserRole.ADMIN:
         raise HTTPException(status_code=403, detail="Access denied")
 
-    # Total orders + total spent
     summary = await db.execute(
         select(
             func.count(db_models.Order.id),
@@ -92,7 +89,6 @@ async def get_user_analytics(
     )
     total_orders, total_spent = summary.first()
 
-    # Total items bought
     items_agg = await db.execute(
         select(func.coalesce(func.sum(db_models.OrderItem.quantity), 0))
         .select_from(db_models.OrderItem)
@@ -101,7 +97,6 @@ async def get_user_analytics(
     )
     total_items = items_agg.scalar() or 0
 
-    # Most purchased category
     cat_row = await db.execute(
         select(db_models.Product.category, func.sum(db_models.OrderItem.quantity).label("qty"))
         .select_from(db_models.OrderItem)
@@ -122,8 +117,6 @@ async def get_user_analytics(
     }
 
 
-# ── Profile Update ──
-
 @router.put("/profile/update")
 async def update_profile(
     data: schemas.UserUpdate,
@@ -131,28 +124,29 @@ async def update_profile(
     user: db_models.User = Depends(get_current_user),
 ):
     if data.name is not None:
-        user.name = data.name
+        user.name = data.name.strip()
     if data.email is not None:
+        clean_email = data.email.strip().lower()
         existing = await db.execute(
             select(db_models.User).where(
-                and_(db_models.User.email == data.email, db_models.User.id != user.id)
+                and_(db_models.User.email == clean_email, db_models.User.id != user.id)
             )
         )
         if existing.scalars().first():
             raise HTTPException(status_code=400, detail="Email already in use")
-        user.email = data.email
+        user.email = clean_email
     await db.commit()
     await db.refresh(user)
     return {
         "id": user.id,
         "email": user.email,
         "name": user.name,
-        "role": user.role.value,
+        "role": user.role.value if hasattr(user.role, "value") else str(user.role),
+        "referral_code": user.referral_code,
+        "wallet_balance": round(user.wallet_balance or 0.0, 2),
         "created_at": user.created_at.isoformat(),
     }
 
-
-# ── Order Detail ──
 
 @router.get("/order/{order_id}")
 async def get_order_detail(
@@ -160,24 +154,19 @@ async def get_order_detail(
     db: AsyncSession = Depends(get_db),
     user: db_models.User = Depends(get_current_user),
 ):
-    result = await db.execute(
-        select(db_models.Order).where(db_models.Order.id == order_id)
-    )
-    order = result.scalars().first()
+    order = (await db.execute(
+        select(db_models.Order)
+        .options(selectinload(db_models.Order.items).selectinload(db_models.OrderItem.product))
+        .where(db_models.Order.id == order_id)
+    )).scalars().first()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
-    if order.user_id != user.id:
+    if order.user_id != user.id and user.role != db_models.UserRole.ADMIN:
         raise HTTPException(status_code=403, detail="Access denied")
-
-    items_result = await db.execute(
-        select(db_models.OrderItem)
-        .options(joinedload(db_models.OrderItem.product))
-        .where(db_models.OrderItem.order_id == order.id)
-    )
-    items = items_result.scalars().all()
 
     return {
         "order_id": order.id,
+        "order_number": order.order_number,
         "total_amount": order.total_amount,
         "status": order.status.value if order.status else "processing",
         "delivery_address": json.loads(order.delivery_address) if order.delivery_address else None,
@@ -190,12 +179,10 @@ async def get_order_detail(
                 "quantity": item.quantity,
                 "price": item.price_at_time,
             }
-            for item in items
+            for item in order.items
         ],
     }
 
-
-# ── Cancel Order ──
 
 @router.put("/order/cancel/{order_id}")
 async def cancel_order(
@@ -203,70 +190,38 @@ async def cancel_order(
     db: AsyncSession = Depends(get_db),
     user: db_models.User = Depends(get_current_user),
 ):
-    result = await db.execute(
-        select(db_models.Order).where(db_models.Order.id == order_id)
-    )
-    order = result.scalars().first()
-    if not order:
-        raise HTTPException(status_code=404, detail="Order not found")
-    if order.user_id != user.id:
-        raise HTTPException(status_code=403, detail="Access denied")
-
-    current_status = order.status.value if order.status else "processing"
-    if current_status != "processing":
-        raise HTTPException(
-            status_code=400,
-            detail=f"Cannot cancel order with status '{current_status}'. Only 'processing' orders can be cancelled."
-        )
-
-    order.status = db_models.OrderStatus.CANCELLED
-
-    # Restore stock
-    items_result = await db.execute(
-        select(db_models.OrderItem).where(db_models.OrderItem.order_id == order.id)
-    )
-    items = items_result.scalars().all()
-    for item in items:
-        prod_result = await db.execute(
-            select(db_models.Product).where(db_models.Product.id == item.product_id)
-        )
-        product = prod_result.scalars().first()
-        if product:
-            product.stock += item.quantity
-
-    await db.commit()
-    return {"status": "cancelled", "order_id": order.id}
+    from .orders import cancel_order_endpoint
+    return await cancel_order_endpoint(order_id, db, user)
 
 
-# ── Address Management ──
-
-users_me_router = APIRouter(prefix="/users", tags=["users"])
+# ── Address Management (mounted on existing users_me_router so /users/me is NOT overwritten!) ──
 
 @users_me_router.get("/me/addresses", response_model=List[schemas.AddressResponse])
 async def get_my_addresses(
     db: AsyncSession = Depends(get_db),
-    user: db_models.User = Depends(get_current_user)
+    user: db_models.User = Depends(get_current_user),
 ):
     result = await db.execute(
         select(db_models.Address)
         .where(db_models.Address.user_id == user.id)
-        .order_by(db_models.Address.is_default.desc())
+        .order_by(db_models.Address.is_default.desc(), db_models.Address.id.desc())
     )
     return result.scalars().all()
+
 
 @users_me_router.post("/me/addresses", response_model=schemas.AddressResponse)
 async def create_my_address(
     data: schemas.AddressCreate,
     db: AsyncSession = Depends(get_db),
-    user: db_models.User = Depends(get_current_user)
+    user: db_models.User = Depends(get_current_user),
 ):
     if data.is_default:
-        existing = await db.execute(
+        existing = (await db.execute(
             select(db_models.Address).where(
                 and_(db_models.Address.user_id == user.id, db_models.Address.is_default == True)
             )
-        )
-        for addr in existing.scalars().all():
+        )).scalars().all()
+        for addr in existing:
             addr.is_default = False
 
     address = db_models.Address(
@@ -287,26 +242,25 @@ async def create_my_address(
     await db.refresh(address)
     return address
 
+
 @users_me_router.put("/me/addresses/{address_id}", response_model=schemas.AddressResponse)
 async def update_my_address(
     address_id: int,
     data: schemas.AddressUpdate,
     db: AsyncSession = Depends(get_db),
-    user: db_models.User = Depends(get_current_user)
+    user: db_models.User = Depends(get_current_user),
 ):
-    result = await db.execute(
+    address = (await db.execute(
         select(db_models.Address).where(db_models.Address.id == address_id)
-    )
-    address = result.scalars().first()
+    )).scalars().first()
     if not address:
         raise HTTPException(status_code=404, detail="Address not found")
     if address.user_id != user.id:
         raise HTTPException(status_code=403, detail="Access denied")
 
     update_data = data.model_dump(exclude_unset=True)
-
     if update_data.get("is_default"):
-        existing = await db.execute(
+        existing = (await db.execute(
             select(db_models.Address).where(
                 and_(
                     db_models.Address.user_id == user.id,
@@ -314,8 +268,8 @@ async def update_my_address(
                     db_models.Address.id != address_id,
                 )
             )
-        )
-        for addr in existing.scalars().all():
+        )).scalars().all()
+        for addr in existing:
             addr.is_default = False
 
     for key, value in update_data.items():
@@ -325,16 +279,16 @@ async def update_my_address(
     await db.refresh(address)
     return address
 
+
 @users_me_router.delete("/me/addresses/{address_id}")
 async def delete_my_address(
     address_id: int,
     db: AsyncSession = Depends(get_db),
-    user: db_models.User = Depends(get_current_user)
+    user: db_models.User = Depends(get_current_user),
 ):
-    result = await db.execute(
+    address = (await db.execute(
         select(db_models.Address).where(db_models.Address.id == address_id)
-    )
-    address = result.scalars().first()
+    )).scalars().first()
     if not address:
         raise HTTPException(status_code=404, detail="Address not found")
     if address.user_id != user.id:
@@ -344,6 +298,7 @@ async def delete_my_address(
     await db.commit()
     return {"status": "deleted"}
 
+
 @router.get("/addresses/{user_id}")
 async def get_addresses(
     user_id: int,
@@ -352,29 +307,7 @@ async def get_addresses(
 ):
     if user.id != user_id:
         raise HTTPException(status_code=403, detail="Access denied")
-    result = await db.execute(
-        select(db_models.Address)
-        .where(db_models.Address.user_id == user_id)
-        .order_by(db_models.Address.is_default.desc())
-    )
-    addresses = result.scalars().all()
-    return [
-        {
-            "id": a.id,
-            "user_id": a.user_id,
-            "name": a.name,
-            "phone": a.phone,
-            "address_line": a.address_line,
-            "address_line_2": a.address_line_2,
-            "city": a.city,
-            "state": a.state,
-            "pincode": a.pincode,
-            "country": a.country or "United States",
-            "address_type": a.address_type or "Home",
-            "is_default": a.is_default,
-        }
-        for a in addresses
-    ]
+    return await get_my_addresses(db, user)
 
 
 @router.post("/address/add")
@@ -436,7 +369,9 @@ async def get_wishlist(
                 "stock": item.product.stock,
                 "category": item.product.category,
                 "image_url": item.product.image_url,
-            } if item.product else None,
+            }
+            if item.product
+            else None,
         }
         for item in items
     ]
@@ -448,31 +383,30 @@ async def add_to_wishlist(
     db: AsyncSession = Depends(get_db),
     user: db_models.User = Depends(get_current_user),
 ):
-    if user.id != data.user_id:
+    target_user_id = data.user_id if data.user_id is not None else user.id
+    if user.id != target_user_id:
         raise HTTPException(status_code=403, detail="Access denied")
 
-    # Check if already in wishlist
-    existing = await db.execute(
+    existing = (await db.execute(
         select(db_models.Wishlist).where(
             and_(
-                db_models.Wishlist.user_id == data.user_id,
+                db_models.Wishlist.user_id == user.id,
                 db_models.Wishlist.product_id == data.product_id,
             )
         )
-    )
-    if existing.scalars().first():
-        raise HTTPException(status_code=400, detail="Already in wishlist")
+    )).scalars().first()
+    if existing:
+        return {"status": "already_exists", "product_id": data.product_id}
 
-    # Verify product exists
-    prod = await db.execute(
+    prod = (await db.execute(
         select(db_models.Product).where(db_models.Product.id == data.product_id)
-    )
-    if not prod.scalars().first():
+    )).scalars().first()
+    if not prod:
         raise HTTPException(status_code=404, detail="Product not found")
 
-    item = db_models.Wishlist(user_id=data.user_id, product_id=data.product_id)
-    db.add(item)
+    db.add(db_models.Wishlist(user_id=user.id, product_id=data.product_id))
     await db.commit()
+    await recommendation_engine.invalidate_user(user.id)
     return {"status": "added", "product_id": data.product_id}
 
 
@@ -486,20 +420,20 @@ async def remove_from_wishlist(
     if user.id != user_id:
         raise HTTPException(status_code=403, detail="Access denied")
 
-    result = await db.execute(
+    item = (await db.execute(
         select(db_models.Wishlist).where(
             and_(
                 db_models.Wishlist.user_id == user_id,
                 db_models.Wishlist.product_id == product_id,
             )
         )
-    )
-    item = result.scalars().first()
+    )).scalars().first()
     if not item:
         raise HTTPException(status_code=404, detail="Item not in wishlist")
 
     await db.delete(item)
     await db.commit()
+    await recommendation_engine.invalidate_user(user.id)
     return {"status": "removed"}
 
 
@@ -507,22 +441,21 @@ async def remove_from_wishlist(
 
 @router.get("/recently-viewed", response_model=List[schemas.ProductResponse])
 async def get_recently_viewed(
-    limit: int = 10,
+    limit: int = 12,
     db: AsyncSession = Depends(get_db),
-    user: db_models.User = Depends(get_current_user)
+    user: db_models.User = Depends(get_current_user),
 ):
-    result = await db.execute(
+    items = (await db.execute(
         select(db_models.RecentlyViewed)
         .options(selectinload(db_models.RecentlyViewed.product).selectinload(db_models.Product.variants))
         .where(db_models.RecentlyViewed.user_id == user.id)
         .order_by(db_models.RecentlyViewed.viewed_at.desc())
-        .limit(limit * 2)
-    )
-    items = result.scalars().all()
+        .limit(limit * 3)
+    )).scalars().all()
     seen = set()
     prods = []
     for item in items:
-        if item.product and item.product_id not in seen:
+        if item.product and item.product_id not in seen and item.product.status == "approved":
             seen.add(item.product_id)
             prods.append(item.product)
             if len(prods) >= limit:
@@ -535,17 +468,15 @@ async def get_recently_viewed(
 @router.get("/buy-again", response_model=List[schemas.ProductResponse])
 async def get_buy_again(
     db: AsyncSession = Depends(get_db),
-    user: db_models.User = Depends(get_current_user)
+    user: db_models.User = Depends(get_current_user),
 ):
-    # Fetch unique products from user's previous orders
-    result = await db.execute(
+    order_items = (await db.execute(
         select(db_models.OrderItem)
         .options(selectinload(db_models.OrderItem.product).selectinload(db_models.Product.variants))
         .join(db_models.Order, db_models.OrderItem.order_id == db_models.Order.id)
         .where(db_models.Order.user_id == user.id)
         .order_by(db_models.Order.created_at.desc())
-    )
-    order_items = result.scalars().all()
+    )).scalars().all()
     seen = set()
     buy_again_products = []
     for item in order_items:
@@ -553,4 +484,3 @@ async def get_buy_again(
             seen.add(item.product_id)
             buy_again_products.append(item.product)
     return buy_again_products
-

@@ -5,7 +5,18 @@ const WebSocketContext = createContext({
   connected: false,
 });
 
-const WS_URL = `ws://${window.location.hostname}:8000/ws`;
+const getWsUrl = () => {
+  if (import.meta.env.VITE_WS_URL) {
+    return import.meta.env.VITE_WS_URL;
+  }
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  // In Vite dev (port 3000), connect via Vite proxy /api/ws; in prod behind nginx use /ws
+  if (window.location.port === '3000') {
+    return `${protocol}//${window.location.host}/api/ws`;
+  }
+  return `${protocol}//${window.location.host}/ws`;
+};
+
 const RECONNECT_DELAY = 2000;
 const MAX_RECONNECT_DELAY = 30000;
 
@@ -21,7 +32,7 @@ export const WebSocketProvider = ({ children }) => {
     if (wsRef.current?.readyState === WebSocket.OPEN) return;
 
     try {
-      const ws = new WebSocket(WS_URL);
+      const ws = new WebSocket(getWsUrl());
 
       ws.onopen = () => {
         if (!mountedRef.current) return;
@@ -35,7 +46,7 @@ export const WebSocketProvider = ({ children }) => {
           const data = JSON.parse(event.data);
           setLastMessage(data);
         } catch {
-          // ignore non-JSON messages
+          // ignore non-JSON messages (e.g. pong)
         }
       };
 
@@ -44,7 +55,6 @@ export const WebSocketProvider = ({ children }) => {
         setConnected(false);
         wsRef.current = null;
 
-        // Auto-reconnect with exponential backoff
         reconnectTimer.current = setTimeout(() => {
           if (mountedRef.current) {
             reconnectDelay.current = Math.min(reconnectDelay.current * 1.5, MAX_RECONNECT_DELAY);
@@ -54,12 +64,14 @@ export const WebSocketProvider = ({ children }) => {
       };
 
       ws.onerror = () => {
-        ws.close();
+        try {
+          ws.close();
+        } catch {}
       };
 
       wsRef.current = ws;
     } catch {
-      // Connection failed, will retry via onclose
+      // Optional real-time layer must never break core shopping flows
     }
   }, []);
 

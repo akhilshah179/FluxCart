@@ -4,6 +4,7 @@ import { Toaster } from 'react-hot-toast';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { CartProvider, useCart } from './context/CartContext';
 import { WebSocketProvider, useWebSocket } from './context/WebSocketContext';
+import ErrorBoundary from './components/ErrorBoundary';
 import Header from './components/Header';
 import SecondaryNav from './components/SecondaryNav';
 import Footer from './components/Footer';
@@ -19,6 +20,7 @@ import CustomerServicePage from './pages/user/CustomerServicePage';
 import BuyAgainPage from './pages/user/BuyAgainPage';
 import BestSellersPage from './pages/user/BestSellersPage';
 import NewReleasesPage from './pages/user/NewReleasesPage';
+import ReferralsPage from './pages/user/ReferralsPage';
 import Dashboard from './pages/admin/Dashboard';
 import { productService } from './services/api';
 
@@ -30,7 +32,7 @@ const CartInitializer = () => {
   useEffect(() => {
     if (user) refreshCartCount();
     else setCartCount(0);
-  }, [user]);
+  }, [user, refreshCartCount, setCartCount]);
 
   useEffect(() => {
     if (lastMessage) setLastWsMessage(lastMessage);
@@ -80,14 +82,11 @@ const AdminRoute = ({ children }) => {
     return (
       <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', minHeight: '70vh', padding: '2rem' }}>
         <div className="card" style={{ maxWidth: '480px', textAlign: 'center', padding: '2.5rem', borderRadius: '20px', boxShadow: '0 12px 36px rgba(0,0,0,0.08)', background: '#fff', border: '1px solid #fecdd3' }}>
-          <div style={{ background: '#ffe4e6', width: '60px', height: '60px', borderRadius: '50%', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 1.25rem', color: '#e11d48' }}>
-            <span style={{ fontSize: '1.8rem', fontWeight: 900 }}>🛡️</span>
-          </div>
           <h2 style={{ fontSize: '1.45rem', fontWeight: 900, color: '#0f172a', margin: '0 0 0.5rem' }}>
             403 — Access Denied
           </h2>
           <p style={{ color: '#64748b', fontSize: '0.9rem', lineHeight: 1.5, marginBottom: '1.8rem' }}>
-            You are signed in as <strong>{user.email}</strong> (Role: <span style={{ textTransform: 'uppercase', fontWeight: 800, color: '#0f172a' }}>{user.role}</span>), which does not have administrator privileges to access the AI Control Center.
+            You are signed in as <strong>{user.email}</strong> (Role: <span style={{ textTransform: 'uppercase', fontWeight: 800, color: '#0f172a' }}>{user.role}</span>), which does not have administrator privileges.
           </p>
           <div style={{ display: 'flex', gap: '0.75rem', justifyContent: 'center' }}>
             <Link to="/" style={{ background: '#0f172a', color: 'white', padding: '0.65rem 1.25rem', borderRadius: '10px', fontWeight: 800, textDecoration: 'none', fontSize: '0.88rem' }}>
@@ -120,36 +119,40 @@ const AppLayout = () => {
       <SecondaryNav categories={categories} />
 
       <main className="main-content">
-        <Routes>
-          {/* Authentication */}
-          <Route path="/login" element={<LoginPage />} />
+        <ErrorBoundary>
+          <Routes>
+            {/* Authentication */}
+            <Route path="/login" element={<LoginPage />} />
 
-          {/* Public Catalog Routes (Browsing open to all) */}
-          <Route path="/" element={<ProductListing />} />
-          <Route path="/product/:id" element={<ProductDetail />} />
-          <Route path="/deals" element={<DealsPage />} />
-          <Route path="/sell" element={<SellerPage />} />
-          <Route path="/help" element={<CustomerServicePage />} />
-          <Route path="/best-sellers" element={<BestSellersPage />} />
-          <Route path="/new-releases" element={<NewReleasesPage />} />
-          <Route path="/gift-cards" element={<DealsPage />} />
+            {/* Public Catalog Routes */}
+            <Route path="/" element={<ProductListing />} />
+            <Route path="/product/:id" element={<ProductDetail />} />
+            <Route path="/deals" element={<DealsPage />} />
+            <Route path="/sell" element={<SellerPage />} />
+            <Route path="/help" element={<CustomerServicePage />} />
+            <Route path="/best-sellers" element={<BestSellersPage />} />
+            <Route path="/new-releases" element={<NewReleasesPage />} />
+            <Route path="/gift-cards" element={<DealsPage />} />
 
-          {/* Protected User Routes (Require sign in) */}
-          <Route path="/cart" element={<PrivateRoute><CartPage /></PrivateRoute>} />
-          <Route path="/profile" element={<PrivateRoute><ProfilePage /></PrivateRoute>} />
-          <Route path="/account" element={<PrivateRoute><ProfilePage /></PrivateRoute>} />
-          <Route path="/orders" element={<PrivateRoute><ProfilePage /></PrivateRoute>} />
-          <Route path="/order/:id" element={<PrivateRoute><OrderDetailPage /></PrivateRoute>} />
-          <Route path="/buy-again" element={<PrivateRoute><BuyAgainPage /></PrivateRoute>} />
-          <Route path="/recently-viewed" element={<PrivateRoute><BuyAgainPage /></PrivateRoute>} />
+            {/* Protected User Routes */}
+            <Route path="/cart" element={<PrivateRoute><CartPage /></PrivateRoute>} />
+            <Route path="/profile" element={<PrivateRoute><ProfilePage /></PrivateRoute>} />
+            <Route path="/account" element={<PrivateRoute><ProfilePage /></PrivateRoute>} />
+            <Route path="/orders" element={<PrivateRoute><ProfilePage /></PrivateRoute>} />
+            <Route path="/wishlist" element={<PrivateRoute><ProfilePage /></PrivateRoute>} />
+            <Route path="/referrals" element={<PrivateRoute><ReferralsPage /></PrivateRoute>} />
+            <Route path="/order/:id" element={<PrivateRoute><OrderDetailPage /></PrivateRoute>} />
+            <Route path="/buy-again" element={<PrivateRoute><BuyAgainPage /></PrivateRoute>} />
+            <Route path="/recently-viewed" element={<PrivateRoute><BuyAgainPage /></PrivateRoute>} />
 
-          {/* Protected Admin Routes (Require admin role) */}
-          <Route path="/admin" element={<AdminRoute><Dashboard /></AdminRoute>} />
-          <Route path="/admin/*" element={<AdminRoute><Dashboard /></AdminRoute>} />
+            {/* Protected Admin Routes */}
+            <Route path="/admin" element={<AdminRoute><Dashboard /></AdminRoute>} />
+            <Route path="/admin/*" element={<AdminRoute><Dashboard /></AdminRoute>} />
 
-          {/* Fallback */}
-          <Route path="*" element={<Navigate to="/" replace />} />
-        </Routes>
+            {/* Fallback */}
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Routes>
+        </ErrorBoundary>
       </main>
 
       <Footer />
@@ -159,36 +162,34 @@ const AppLayout = () => {
 
 function App() {
   return (
-    <AuthProvider>
-      <CartProvider>
-        <WebSocketProvider>
-          <Router>
-            <CartInitializer />
-            <Toaster
-              position="bottom-right"
-              toastOptions={{
-                duration: 2500,
-                style: {
-                  borderRadius: '10px',
-                  background: '#0f172a',
-                  color: '#f8fafc',
-                  fontSize: '0.9rem',
-                  fontWeight: 500,
-                  padding: '12px 16px',
-                },
-                success: {
-                  iconTheme: { primary: '#10b981', secondary: '#fff' },
-                },
-                error: {
-                  iconTheme: { primary: '#ef4444', secondary: '#fff' },
-                },
-              }}
-            />
-            <AppLayout />
-          </Router>
-        </WebSocketProvider>
-      </CartProvider>
-    </AuthProvider>
+    <ErrorBoundary>
+      <AuthProvider>
+        <CartProvider>
+          <WebSocketProvider>
+            <Router>
+              <CartInitializer />
+              <Toaster
+                position="bottom-right"
+                toastOptions={{
+                  duration: 2500,
+                  style: {
+                    borderRadius: '10px',
+                    background: '#0f172a',
+                    color: '#f8fafc',
+                    fontSize: '0.9rem',
+                    fontWeight: 500,
+                    padding: '12px 16px',
+                  },
+                  success: { iconTheme: { primary: '#10b981', secondary: '#fff' } },
+                  error: { iconTheme: { primary: '#ef4444', secondary: '#fff' } },
+                }}
+              />
+              <AppLayout />
+            </Router>
+          </WebSocketProvider>
+        </CartProvider>
+      </AuthProvider>
+    </ErrorBoundary>
   );
 }
 

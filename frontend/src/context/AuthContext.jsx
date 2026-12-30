@@ -6,6 +6,7 @@ const AuthContext = createContext({
   loading: true,
   isAuthenticated: false,
   isAdmin: false,
+  isSeller: false,
   login: async () => {},
   loginWithGoogle: async () => {},
   register: async () => {},
@@ -19,14 +20,21 @@ export const AuthProvider = ({ children }) => {
 
   const normalizeProfile = (profile) => {
     if (!profile) return null;
-    const roleStr = typeof profile.role === 'string'
-      ? profile.role.toLowerCase()
-      : (profile.role?.value ? String(profile.role.value).toLowerCase() : 'user');
-    return {
-      ...profile,
-      role: roleStr,
-    };
+    const roleStr =
+      typeof profile.role === 'string'
+        ? profile.role.toLowerCase()
+        : profile.role?.value
+        ? String(profile.role.value).toLowerCase()
+        : 'user';
+    return { ...profile, role: roleStr };
   };
+
+  const clearSession = useCallback(() => {
+    localStorage.removeItem('token');
+    localStorage.removeItem('refreshToken');
+    localStorage.removeItem('userId');
+    setUser(null);
+  }, []);
 
   const initAuth = useCallback(async () => {
     const token = localStorage.getItem('token');
@@ -39,55 +47,49 @@ export const AuthProvider = ({ children }) => {
     try {
       const profile = await userService.getProfile();
       const normalized = normalizeProfile(profile);
-      if (normalized && normalized.id) {
-        localStorage.setItem('userId', normalized.id);
+      if (normalized?.id) {
+        localStorage.setItem('userId', String(normalized.id));
         setUser(normalized);
       } else {
-        localStorage.removeItem('token');
-        localStorage.removeItem('userId');
-        setUser(null);
+        clearSession();
       }
-    } catch (error) {
-      console.warn("Auth session validation failed:", error?.message);
-      localStorage.removeItem('token');
-      localStorage.removeItem('userId');
-      setUser(null);
+    } catch {
+      clearSession();
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [clearSession]);
 
   useEffect(() => {
     initAuth();
+    const onExpired = () => setUser(null);
+    window.addEventListener('auth:expired', onExpired);
+    return () => window.removeEventListener('auth:expired', onExpired);
   }, [initAuth]);
 
-  const login = async (credentials) => {
-    const data = await authService.login(credentials);
-    if (!data.access_token) {
-      throw new Error("Login failed: no access token received");
+  const persistTokensAndLoadProfile = async (data) => {
+    if (!data?.access_token) {
+      throw new Error('Authentication failed: no access token received');
     }
     localStorage.setItem('token', data.access_token);
-    
-    // Immediately fetch full profile with token
+    if (data.refresh_token) {
+      localStorage.setItem('refreshToken', data.refresh_token);
+    }
     const profile = await userService.getProfile();
     const normalized = normalizeProfile(profile);
-    localStorage.setItem('userId', normalized.id);
+    localStorage.setItem('userId', String(normalized.id));
     setUser(normalized);
     return normalized;
   };
 
+  const login = async (credentials) => {
+    const data = await authService.login(credentials);
+    return await persistTokensAndLoadProfile(data);
+  };
+
   const loginWithGoogle = async (credential) => {
     const data = await authService.googleLogin(credential);
-    if (!data.access_token) {
-      throw new Error("Google login failed: no access token received");
-    }
-    localStorage.setItem('token', data.access_token);
-    
-    const profile = await userService.getProfile();
-    const normalized = normalizeProfile(profile);
-    localStorage.setItem('userId', normalized.id);
-    setUser(normalized);
-    return normalized;
+    return await persistTokensAndLoadProfile(data);
   };
 
   const register = async (userData) => {
@@ -106,30 +108,33 @@ export const AuthProvider = ({ children }) => {
   };
 
   const logout = () => {
-    localStorage.removeItem('token');
-    localStorage.removeItem('userId');
-    setUser(null);
+    const refreshToken = localStorage.getItem('refreshToken');
+    clearSession();
+    authService.logout(refreshToken);
   };
 
   const isAdmin = Boolean(user && user.role === 'admin');
+  const isSeller = Boolean(user && (user.role === 'seller' || user.role === 'admin'));
   const isAuthenticated = Boolean(user && user.id);
 
   return (
-    <AuthContext.Provider value={{
-      user,
-      loading,
-      isAuthenticated,
-      isAdmin,
-      login,
-      loginWithGoogle,
-      register,
-      logout,
-      refreshProfile
-    }}>
+    <AuthContext.Provider
+      value={{
+        user,
+        loading,
+        isAuthenticated,
+        isAdmin,
+        isSeller,
+        login,
+        loginWithGoogle,
+        register,
+        logout,
+        refreshProfile,
+      }}
+    >
       {children}
     </AuthContext.Provider>
   );
 };
 
 export const useAuth = () => useContext(AuthContext);
-

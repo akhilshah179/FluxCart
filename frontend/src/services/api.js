@@ -1,10 +1,13 @@
 import axios from 'axios';
 
+const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api';
+
 const api = axios.create({
-  baseURL: '/api',
+  baseURL: API_BASE,
+  timeout: 15000,
 });
 
-// Interceptor to add auth token
+// Attach access token to every outgoing request
 api.interceptors.request.use((config) => {
   const token = localStorage.getItem('token');
   if (token) {
@@ -13,16 +16,57 @@ api.interceptors.request.use((config) => {
   return config;
 });
 
-// Interceptor to handle session expiration globally
+// Single-flight refresh token handling
+let refreshPromise = null;
+
+const clearAuthStorage = () => {
+  localStorage.removeItem('token');
+  localStorage.removeItem('refreshToken');
+  localStorage.removeItem('userId');
+  window.dispatchEvent(new Event('auth:expired'));
+};
+
 api.interceptors.response.use(
   (response) => response,
-  (error) => {
-    if (error.response && error.response.status === 401) {
-      const url = error.config?.url || '';
-      const isAuthEndpoint = url.includes('/auth/login') || url.includes('/auth/google') || url.includes('/auth/register');
-      if (!isAuthEndpoint) {
-        localStorage.removeItem('token');
-        localStorage.removeItem('userId');
+  async (error) => {
+    const originalRequest = error.config;
+    const status = error.response?.status;
+    const url = originalRequest?.url || '';
+    const isAuthEndpoint =
+      url.includes('/auth/login') ||
+      url.includes('/auth/google') ||
+      url.includes('/auth/register') ||
+      url.includes('/auth/refresh') ||
+      url.includes('/auth/logout');
+
+    if (status === 401 && !isAuthEndpoint && originalRequest && !originalRequest._retry) {
+      const refreshToken = localStorage.getItem('refreshToken');
+      if (refreshToken) {
+        originalRequest._retry = true;
+        try {
+          if (!refreshPromise) {
+            refreshPromise = axios
+              .post(`${API_BASE}/auth/refresh`, { refresh_token: refreshToken })
+              .then((res) => res.data)
+              .finally(() => {
+                refreshPromise = null;
+              });
+          }
+          const tokens = await refreshPromise;
+          if (tokens?.access_token) {
+            localStorage.setItem('token', tokens.access_token);
+            if (tokens.refresh_token) {
+              localStorage.setItem('refreshToken', tokens.refresh_token);
+            }
+            originalRequest.headers.Authorization = `Bearer ${tokens.access_token}`;
+            return api(originalRequest);
+          }
+        } catch {
+          clearAuthStorage();
+          return Promise.reject(error);
+        }
+      } else {
+        clearAuthStorage();
       }
     }
     return Promise.reject(error);
@@ -32,10 +76,10 @@ api.interceptors.response.use(
 export const authService = {
   login: async (credentials) => {
     const params = new URLSearchParams();
-    params.append('username', credentials.email);
+    params.append('username', credentials.email.trim().toLowerCase());
     params.append('password', credentials.password);
     const response = await api.post('/auth/login', params, {
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     });
     return response.data;
   },
@@ -47,10 +91,17 @@ export const authService = {
     const response = await api.post('/auth/google', { id_token: credential });
     return response.data;
   },
+  logout: async (refreshToken) => {
+    try {
+      await api.post('/auth/logout', { refresh_token: refreshToken || null });
+    } catch {
+      // Ignore network errors during logout; client storage is cleared regardless
+    }
+  },
 };
 
 export const productService = {
-  getProducts: async ({ category, subcategory, brand, search, min_price, max_price, sort } = {}) => {
+  getProducts: async ({ category, subcategory, brand, search, min_price, max_price, sort, offset, limit } = {}) => {
     const params = {};
     if (category) params.category = category;
     if (subcategory) params.subcategory = subcategory;
@@ -59,11 +110,17 @@ export const productService = {
     if (min_price !== undefined && min_price !== '') params.min_price = min_price;
     if (max_price !== undefined && max_price !== '') params.max_price = max_price;
     if (sort) params.sort = sort;
+    if (offset !== undefined) params.offset = offset;
+    if (limit !== undefined) params.limit = limit;
     const response = await api.get('/products/', { params });
     return response.data;
   },
   getProduct: async (id) => {
     const response = await api.get(`/products/${id}`);
+    return response.data;
+  },
+  getRelated: async (id, limit = 8) => {
+    const response = await api.get(`/products/${id}/related`, { params: { limit } });
     return response.data;
   },
   getCategories: async () => {
@@ -116,6 +173,10 @@ export const sellerService = {
     const response = await api.get('/seller/products');
     return response.data;
   },
+  getOrders: async () => {
+    const response = await api.get('/seller/orders');
+    return response.data;
+  },
   createProduct: async (productData) => {
     const response = await api.post('/seller/products', productData);
     return response.data;
@@ -125,6 +186,10 @@ export const sellerService = {
     if (base_price !== undefined) params.base_price = base_price;
     if (stock !== undefined) params.stock = stock;
     const response = await api.put(`/seller/products/${id}`, null, { params });
+    return response.data;
+  },
+  deleteProduct: async (id) => {
+    const response = await api.delete(`/seller/products/${id}`);
     return response.data;
   },
   getAnalytics: async () => {
@@ -167,11 +232,24 @@ export const userService = {
   },
 };
 
+export const referralService = {
+  getMyReferrals: async () => {
+    const response = await api.get('/referrals/me');
+    return response.data;
+  },
+  applyReferral: async (referralCode) => {
+    const response = await api.post('/referrals/apply', { referral_code: referralCode });
+    return response.data;
+  },
+};
 
-const getUserId = () => parseInt(localStorage.getItem('userId') || '1');
+const getUserId = () => parseInt(localStorage.getItem('userId') || '0', 10);
 
 export const cartService = {
   getCart: async () => {
+    if (!localStorage.getItem('token')) {
+      return { items: [], grand_total: 0 };
+    }
     try {
       const response = await api.get('/cart/');
       return response.data || { items: [], grand_total: 0 };
@@ -179,36 +257,17 @@ export const cartService = {
       if (err.response?.status === 401) {
         return { items: [], grand_total: 0 };
       }
-      // Fallback
-      try {
-        const userId = getUserId();
-        const response = await api.get(`/cart/${userId}`);
-        return response.data || { items: [], grand_total: 0 };
-      } catch {
-        return { items: [], grand_total: 0 };
-      }
+      throw err;
     }
   },
-
   addToCart: async (productId, quantity = 1, variantId = null) => {
-    try {
-      const response = await api.post('/cart/items', {
-        product_id: productId,
-        quantity,
-        variant_id: variantId || null
-      });
-      return response.data;
-    } catch (err) {
-      // Compatibility fallback
-      const response = await api.post('/cart/add', {
-        product_id: productId,
-        quantity,
-        variant_id: variantId || null
-      });
-      return response.data;
-    }
+    const response = await api.post('/cart/items', {
+      product_id: productId,
+      quantity,
+      variant_id: variantId || null,
+    });
+    return response.data;
   },
-
   updateQuantity: async (productId, quantity) => {
     const userId = getUserId();
     const response = await api.post(
@@ -216,22 +275,17 @@ export const cartService = {
     );
     return response.data;
   },
-
   removeFromCart: async (productId) => {
     const userId = getUserId();
     const response = await api.delete(`/cart/remove/${userId}/${productId}`);
     return response.data;
   },
-
-  checkout: async (addressId) => {
-    const userId = getUserId();
-    try {
-      const response = await api.post('/orders/', { address_id: addressId });
-      return response.data;
-    } catch {
-      const response = await api.post(`/cart/checkout/${userId}?address_id=${addressId}`);
-      return response.data;
-    }
+  checkout: async (addressId, idempotencyKey = null) => {
+    const response = await api.post('/orders/', {
+      address_id: addressId,
+      idempotency_key: idempotencyKey || undefined,
+    });
+    return response.data;
   },
 };
 
@@ -278,12 +332,20 @@ export const adminService = {
     const response = await api.get('/admin/inventory/status');
     return response.data;
   },
+  getPendingProducts: async () => {
+    const response = await api.get('/admin/products/pending');
+    return response.data;
+  },
+  updateProductStatus: async (productId, statusVal) => {
+    const response = await api.put(`/admin/products/${productId}/status?status_val=${encodeURIComponent(statusVal)}`);
+    return response.data;
+  },
   getUsers: async ({ skip = 0, limit = 100 } = {}) => {
     const response = await api.get('/admin/users', { params: { skip, limit } });
     return response.data;
   },
   updateUserRole: async (userId, newRole) => {
-    const response = await api.post(`/admin/users/${userId}/role?new_role=${newRole}`);
+    const response = await api.post(`/admin/users/${userId}/role?new_role=${encodeURIComponent(newRole)}`);
     return response.data;
   },
   getOrders: async ({ skip = 0, limit = 50 } = {}) => {
@@ -291,59 +353,56 @@ export const adminService = {
     return response.data;
   },
   updateOrderStatus: async (orderId, status) => {
-    const response = await api.put(`/admin/orders/${orderId}/status?status_val=${status}`);
+    const response = await api.put(`/admin/orders/${orderId}/status?status_val=${encodeURIComponent(status)}`);
     return response.data;
   },
 };
 
 export const orderService = {
-  buyNow: async ({ product_id, variant_id, quantity, address_id }) => {
+  buyNow: async ({ product_id, variant_id, quantity, address_id, idempotency_key }) => {
     const response = await api.post('/orders/buy-now', {
       product_id,
       variant_id: variant_id || null,
       quantity: quantity || 1,
-      address_id
+      address_id,
+      idempotency_key: idempotency_key || undefined,
     });
     return response.data;
   },
-  createOrder: async (addressId) => {
-    const response = await api.post('/orders/', { address_id: addressId });
+  createOrder: async (addressId, idempotencyKey = null) => {
+    const response = await api.post('/orders/', {
+      address_id: addressId,
+      idempotency_key: idempotencyKey || undefined,
+    });
     return response.data;
   },
-  getOrders: async (userId) => {
-    try {
-      const response = await api.get('/orders/');
-      return response.data;
-    } catch {
-      const response = await api.get(`/user/orders/${userId}`);
-      return response.data;
-    }
+  getOrders: async () => {
+    const response = await api.get('/orders/');
+    return response.data;
   },
   getAnalytics: async (userId) => {
     const response = await api.get(`/user/analytics/${userId}`);
     return response.data;
   },
   getOrderDetail: async (orderId) => {
-    try {
-      const response = await api.get(`/orders/${orderId}`);
-      return response.data;
-    } catch {
-      const response = await api.get(`/user/order/${orderId}`);
-      return response.data;
-    }
+    const response = await api.get(`/orders/${orderId}`);
+    return response.data;
   },
   cancelOrder: async (orderId) => {
-    const response = await api.put(`/user/order/cancel/${orderId}`);
+    const response = await api.put(`/orders/${orderId}/cancel`);
     return response.data;
   },
   downloadInvoice: async (orderId) => {
     const token = localStorage.getItem('token');
-    const res = await fetch(`/api/order/invoice/${orderId}`, {
+    const res = await fetch(`${API_BASE}/order/invoice/${orderId}`, {
       headers: { Authorization: `Bearer ${token}` },
     });
     if (!res.ok) {
       let msg = 'Failed to download invoice';
-      try { const j = await res.json(); msg = j.detail || msg; } catch {}
+      try {
+        const j = await res.json();
+        msg = j.detail || msg;
+      } catch {}
       throw new Error(msg);
     }
     const blob = await res.blob();
@@ -359,41 +418,21 @@ export const orderService = {
 };
 
 export const addressService = {
-  getAddresses: async (userId) => {
-    try {
-      const response = await api.get('/users/me/addresses');
-      return response.data;
-    } catch {
-      const response = await api.get(`/user/addresses/${userId}`);
-      return response.data;
-    }
+  getAddresses: async () => {
+    const response = await api.get('/users/me/addresses');
+    return response.data;
   },
   addAddress: async (data) => {
-    try {
-      const response = await api.post('/users/me/addresses', data);
-      return response.data;
-    } catch {
-      const response = await api.post('/user/address/add', data);
-      return response.data;
-    }
+    const response = await api.post('/users/me/addresses', data);
+    return response.data;
   },
   updateAddress: async (id, data) => {
-    try {
-      const response = await api.put(`/users/me/addresses/${id}`, data);
-      return response.data;
-    } catch {
-      const response = await api.put(`/user/address/update/${id}`, data);
-      return response.data;
-    }
+    const response = await api.put(`/users/me/addresses/${id}`, data);
+    return response.data;
   },
   deleteAddress: async (id) => {
-    try {
-      const response = await api.delete(`/users/me/addresses/${id}`);
-      return response.data;
-    } catch {
-      const response = await api.delete(`/user/address/${id}`);
-      return response.data;
-    }
+    const response = await api.delete(`/users/me/addresses/${id}`);
+    return response.data;
   },
 };
 

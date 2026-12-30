@@ -1,34 +1,55 @@
-from pydantic import BaseModel, EmailStr
-from typing import Optional, List
 from datetime import datetime
-from .db_models import UserRole, EventType, OrderStatus
+from typing import Optional, List
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from .db_models import UserRole, EventType
+
 
 class UserBase(BaseModel):
     email: EmailStr
 
+
 class UserCreate(UserBase):
-    password: str
-    role: UserRole = UserRole.USER
+    password: str = Field(..., min_length=6, max_length=128)
+    name: Optional[str] = Field(default=None, max_length=100)
+    referral_code: Optional[str] = Field(default=None, max_length=32)
+    # Note: self-registration never grants elevated roles regardless of payload
+
 
 class UserResponse(UserBase):
     id: int
     name: Optional[str] = None
     role: UserRole
+    referral_code: Optional[str] = None
+    wallet_balance: float = 0.0
+    is_active: bool = True
     created_at: datetime
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
+
 
 class UserUpdate(BaseModel):
-    name: Optional[str] = None
+    name: Optional[str] = Field(default=None, min_length=1, max_length=100)
     email: Optional[EmailStr] = None
+
 
 class Token(BaseModel):
     access_token: str
-    token_type: str
+    refresh_token: Optional[str] = None
+    token_type: str = "bearer"
+    expires_in: Optional[int] = None
+
+
+class RefreshTokenRequest(BaseModel):
+    refresh_token: str
+
+
+class LogoutRequest(BaseModel):
+    refresh_token: Optional[str] = None
+
 
 class TokenData(BaseModel):
     email: Optional[str] = None
     role: Optional[UserRole] = None
+
 
 class CategoryBase(BaseModel):
     name: str
@@ -37,34 +58,37 @@ class CategoryBase(BaseModel):
     parent_id: Optional[int] = None
     image_url: Optional[str] = None
 
+
 class CategoryResponse(CategoryBase):
     id: int
-    subcategories: Optional[List['CategoryResponse']] = []
-    class Config:
-        from_attributes = True
+    subcategories: Optional[List["CategoryResponse"]] = []
+    model_config = ConfigDict(from_attributes=True)
+
 
 # ── Product Variant Schemas ──
 class ProductVariantBase(BaseModel):
     sku: str
     name: str
-    attributes: Optional[str] = None  # JSON string
+    attributes: Optional[str] = None
     price_modifier: Optional[float] = 0.0
     base_price: float
     current_price: float
     stock: int
     reserved_stock: Optional[int] = 0
     sold_stock: Optional[int] = 0
-    images: Optional[str] = None  # JSON list
+    images: Optional[str] = None
     is_active: Optional[bool] = True
+
 
 class ProductVariantCreate(ProductVariantBase):
     product_id: int
 
+
 class ProductVariantResponse(ProductVariantBase):
     id: int
     product_id: int
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
+
 
 class ProductBase(BaseModel):
     name: str
@@ -82,18 +106,19 @@ class ProductBase(BaseModel):
     product_type: Optional[str] = None
     image_url: Optional[str] = None
     images: Optional[str] = None
-    specifications: Optional[str] = None  # JSON formatted dict string
+    specifications: Optional[str] = None
     rating: Optional[float] = 4.5
     review_count: Optional[int] = 12
     seller_id: Optional[int] = None
     status: Optional[str] = "approved"
 
+
 class ProductCreate(BaseModel):
-    name: str
-    description: str
-    base_price: float
-    stock: int
-    category: str
+    name: str = Field(..., min_length=2, max_length=200)
+    description: str = Field(..., min_length=5, max_length=2000)
+    base_price: float = Field(..., gt=0)
+    stock: int = Field(..., ge=0)
+    category: str = Field(..., min_length=2, max_length=100)
     subcategory: Optional[str] = None
     brand: Optional[str] = None
     product_type: Optional[str] = None
@@ -101,46 +126,52 @@ class ProductCreate(BaseModel):
     images: Optional[str] = None
     specifications: Optional[str] = None
 
+
 class ProductResponse(ProductBase):
     id: int
     variants: Optional[List[ProductVariantResponse]] = []
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
+
 
 class EventBase(BaseModel):
     product_id: int
     event_type: EventType
 
+
 class EventResponse(EventBase):
     id: int
     user_id: int
     timestamp: datetime
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
+
 
 class CartItemBase(BaseModel):
     product_id: int
     variant_id: Optional[int] = None
-    quantity: int
+    quantity: int = Field(default=1, ge=1, le=50)
+
 
 class CartItemCreate(CartItemBase):
     pass
+
 
 class CartItemResponse(CartItemBase):
     id: int
     product: ProductResponse
     variant: Optional[ProductVariantResponse] = None
     price_at_time: float
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
+
 
 class CartResponse(BaseModel):
     items: List[CartItemResponse]
     grand_total: float
 
+
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str
+
 
 # ── Deal schemas ──
 class DealResponse(BaseModel):
@@ -152,13 +183,20 @@ class DealResponse(BaseModel):
     end_time: datetime
     is_active: bool
     product: Optional[ProductResponse] = None
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
+
+
+class DealCreateRequest(BaseModel):
+    product_id: int
+    discount_percentage: float = Field(default=20.0, gt=0, le=90)
+    duration_hours: int = Field(default=24, ge=1, le=720)
+
 
 # ── Seller schemas ──
 class SellerRegister(BaseModel):
-    store_name: str
-    store_description: Optional[str] = None
+    store_name: str = Field(..., min_length=2, max_length=120)
+    store_description: Optional[str] = Field(default=None, max_length=1000)
+
 
 class SellerProfileResponse(BaseModel):
     id: int
@@ -168,15 +206,16 @@ class SellerProfileResponse(BaseModel):
     status: str
     rating: float
     created_at: datetime
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
+
 
 # ── Review schemas ──
 class ReviewCreate(BaseModel):
-    product_id: int
-    rating: int
-    title: Optional[str] = None
-    comment: Optional[str] = None
+    product_id: Optional[int] = None
+    rating: int = Field(..., ge=1, le=5)
+    title: Optional[str] = Field(default=None, max_length=150)
+    comment: Optional[str] = Field(default=None, max_length=2000)
+
 
 class ReviewResponse(BaseModel):
     id: int
@@ -187,14 +226,15 @@ class ReviewResponse(BaseModel):
     comment: Optional[str] = None
     created_at: datetime
     user_name: Optional[str] = None
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
+
 
 # ── Support schemas ──
 class SupportTicketCreate(BaseModel):
-    subject: str
-    category: str
-    message: str
+    subject: str = Field(..., min_length=3, max_length=200)
+    category: str = Field(..., min_length=2, max_length=100)
+    message: str = Field(..., min_length=5, max_length=4000)
+
 
 class SupportTicketResponse(BaseModel):
     id: int
@@ -204,25 +244,26 @@ class SupportTicketResponse(BaseModel):
     message: str
     status: str
     created_at: datetime
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
+
 
 # ── Address schemas ──
-
 class AddressBase(BaseModel):
-    name: str
-    phone: str
-    address_line: str
-    address_line_2: Optional[str] = None
-    city: str
-    state: str
-    pincode: str
+    name: str = Field(..., min_length=1, max_length=120)
+    phone: str = Field(..., min_length=5, max_length=25)
+    address_line: str = Field(..., min_length=3, max_length=250)
+    address_line_2: Optional[str] = Field(default=None, max_length=250)
+    city: str = Field(..., min_length=1, max_length=100)
+    state: str = Field(..., min_length=1, max_length=100)
+    pincode: str = Field(..., min_length=3, max_length=20)
     country: Optional[str] = "United States"
     address_type: Optional[str] = "Home"
     is_default: bool = False
 
+
 class AddressCreate(AddressBase):
     pass
+
 
 class AddressUpdate(BaseModel):
     name: Optional[str] = None
@@ -236,22 +277,26 @@ class AddressUpdate(BaseModel):
     address_type: Optional[str] = None
     is_default: Optional[bool] = None
 
+
 class AddressResponse(AddressBase):
     id: int
     user_id: int
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
+
 
 # ── Order schemas ──
-
 class OrderBuyNowRequest(BaseModel):
     product_id: int
     variant_id: Optional[int] = None
-    quantity: int = 1
+    quantity: int = Field(default=1, ge=1, le=50)
     address_id: int
+    idempotency_key: Optional[str] = Field(default=None, max_length=64)
+
 
 class OrderCreateRequest(BaseModel):
     address_id: int
+    idempotency_key: Optional[str] = Field(default=None, max_length=64)
+
 
 class OrderItemResponse(BaseModel):
     id: int
@@ -261,8 +306,8 @@ class OrderItemResponse(BaseModel):
     price_at_time: float
     product: Optional[ProductResponse] = None
     variant: Optional[ProductVariantResponse] = None
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
+
 
 class OrderResponse(BaseModel):
     id: int
@@ -270,26 +315,65 @@ class OrderResponse(BaseModel):
     user_id: int
     seller_id: Optional[int] = None
     total_amount: float
+    discount_amount: float = 0.0
     delivery_charges: float = 0.0
     order_status: str
     payment_status: str
+    status: Optional[str] = None
     delivery_address: Optional[str] = None
     created_at: datetime
     items: List[OrderItemResponse] = []
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
+
 
 # ── Wishlist schemas ──
-
 class WishlistAdd(BaseModel):
-    user_id: int
+    user_id: Optional[int] = None
     product_id: int
+
 
 class WishlistRemove(BaseModel):
-    user_id: int
+    user_id: Optional[int] = None
     product_id: int
+
 
 class GoogleAuthRequest(BaseModel):
     id_token: str
 
 
+# ── Referral schemas ──
+class ApplyReferralRequest(BaseModel):
+    referral_code: str = Field(..., min_length=4, max_length=32)
+
+
+class ReferralRecordResponse(BaseModel):
+    id: int
+    referee_email: str
+    status: str
+    reward_amount: float
+    qualifying_order_id: Optional[int] = None
+    created_at: datetime
+    rewarded_at: Optional[datetime] = None
+
+
+class ReferralTransactionResponse(BaseModel):
+    id: int
+    amount: float
+    tx_type: str
+    description: Optional[str] = None
+    created_at: datetime
+    model_config = ConfigDict(from_attributes=True)
+
+
+class ReferralSummaryResponse(BaseModel):
+    referral_code: str
+    referral_link: str
+    wallet_balance: float
+    total_referrals: int
+    rewarded_referrals: int
+    pending_referrals: int
+    total_earned: float
+    reward_per_referral: float
+    qualifying_order_min: float
+    referrals: List[ReferralRecordResponse] = []
+    transactions: List[ReferralTransactionResponse] = []

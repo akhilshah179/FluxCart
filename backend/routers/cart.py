@@ -1,27 +1,36 @@
+from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy.orm import selectinload
-from typing import List, Optional
 
 from ..database import get_db
 from ..models import db_models, schemas
-from .auth import get_current_user
+from ..services.recommendation_engine import recommendation_engine
 from ..services.websocket_manager import manager
+from .auth import get_current_user
 
 router = APIRouter(prefix="/cart", tags=["cart"])
+
+
+def _effective_stock(product: db_models.Product, variant: Optional[db_models.ProductVariant]) -> int:
+    if variant:
+        return int(variant.stock or 0)
+    if product.available_stock is not None:
+        return int(product.available_stock)
+    return int(product.stock or 0)
 
 
 @router.get("/", response_model=schemas.CartResponse)
 async def get_my_cart(
     db: AsyncSession = Depends(get_db),
-    user: db_models.User = Depends(get_current_user)
+    user: db_models.User = Depends(get_current_user),
 ):
     result = await db.execute(
         select(db_models.CartItem)
         .options(
-            selectinload(db_models.CartItem.product),
-            selectinload(db_models.CartItem.variant)
+            selectinload(db_models.CartItem.product).selectinload(db_models.Product.variants),
+            selectinload(db_models.CartItem.variant),
         )
         .where(db_models.CartItem.user_id == user.id)
     )
@@ -34,9 +43,8 @@ async def get_my_cart(
 async def add_item_to_cart(
     req: schemas.CartItemCreate,
     db: AsyncSession = Depends(get_db),
-    user: db_models.User = Depends(get_current_user)
+    user: db_models.User = Depends(get_current_user),
 ):
-    # Verify product
     prod_res = await db.execute(
         select(db_models.Product).where(db_models.Product.id == req.product_id)
     )
@@ -50,41 +58,38 @@ async def add_item_to_cart(
             select(db_models.ProductVariant).where(
                 db_models.ProductVariant.id == req.variant_id,
                 db_models.ProductVariant.product_id == req.product_id,
-                db_models.ProductVariant.is_active == True
+                db_models.ProductVariant.is_active == True,
             )
         )
         variant = var_res.scalars().first()
         if not variant:
             raise HTTPException(status_code=400, detail="Invalid variant selected")
 
-    available_stock = variant.stock if variant else (product.available_stock or product.stock)
+    available_stock = _effective_stock(product, variant)
     if available_stock < req.quantity:
         raise HTTPException(
             status_code=400,
-            detail=f"Only {available_stock} item(s) available in stock"
+            detail=f"Only {available_stock} item(s) available in stock",
         )
 
-    # Check if item already exists in user cart
     query = select(db_models.CartItem).where(
         db_models.CartItem.user_id == user.id,
-        db_models.CartItem.product_id == req.product_id
+        db_models.CartItem.product_id == req.product_id,
     )
     if req.variant_id:
         query = query.where(db_models.CartItem.variant_id == req.variant_id)
     else:
         query = query.where(db_models.CartItem.variant_id.is_(None))
 
-    cart_res = await db.execute(query)
-    existing_item = cart_res.scalars().first()
-
-    unit_price = (product.current_price + (variant.price_modifier if variant else 0.0))
+    existing_item = (await db.execute(query)).scalars().first()
+    unit_price = round(float(product.current_price) + float(variant.price_modifier if variant else 0.0), 2)
 
     if existing_item:
         new_qty = existing_item.quantity + req.quantity
         if available_stock < new_qty:
             raise HTTPException(
                 status_code=400,
-                detail=f"Cannot add {req.quantity} more. Stock limit is {available_stock}"
+                detail=f"Cannot add {req.quantity} more. Stock limit is {available_stock}",
             )
         existing_item.quantity = new_qty
         existing_item.price_at_time = unit_price
@@ -95,36 +100,42 @@ async def add_item_to_cart(
             product_id=req.product_id,
             variant_id=req.variant_id,
             quantity=req.quantity,
-            price_at_time=unit_price
+            price_at_time=unit_price,
         )
         db.add(db_item)
 
+    db.add(db_models.Event(
+        user_id=user.id,
+        product_id=req.product_id,
+        event_type=db_models.EventType.ADD_TO_CART,
+    ))
     await db.commit()
-    
-    # Reload item with relationships
+    await recommendation_engine.invalidate_user(user.id)
+
     res = await db.execute(
         select(db_models.CartItem)
         .options(
-            selectinload(db_models.CartItem.product),
-            selectinload(db_models.CartItem.variant)
+            selectinload(db_models.CartItem.product).selectinload(db_models.Product.variants),
+            selectinload(db_models.CartItem.variant),
         )
         .where(db_models.CartItem.id == db_item.id)
     )
+    await manager.broadcast({"type": "cart_update", "user_id": user.id})
     return res.scalars().first()
 
 
-@router.put("/items/{item_id}", response_model=schemas.CartItemResponse)
+@router.put("/items/{item_id}")
 async def update_cart_item(
     item_id: int,
     quantity: int,
     db: AsyncSession = Depends(get_db),
-    user: db_models.User = Depends(get_current_user)
+    user: db_models.User = Depends(get_current_user),
 ):
     res = await db.execute(
         select(db_models.CartItem)
         .options(
-            selectinload(db_models.CartItem.product),
-            selectinload(db_models.CartItem.variant)
+            selectinload(db_models.CartItem.product).selectinload(db_models.Product.variants),
+            selectinload(db_models.CartItem.variant),
         )
         .where(db_models.CartItem.id == item_id)
     )
@@ -137,18 +148,17 @@ async def update_cart_item(
     if quantity <= 0:
         await db.delete(citem)
         await db.commit()
-        raise HTTPException(status_code=200, detail="Item removed")
+        await manager.broadcast({"type": "cart_update", "user_id": user.id})
+        return {"status": "removed", "item_id": item_id}
 
-    available_stock = citem.variant.stock if citem.variant else (citem.product.available_stock or citem.product.stock)
+    available_stock = _effective_stock(citem.product, citem.variant)
     if available_stock < quantity:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Only {available_stock} unit(s) available"
-        )
+        raise HTTPException(status_code=400, detail=f"Only {available_stock} unit(s) available")
 
     citem.quantity = quantity
     await db.commit()
     await db.refresh(citem)
+    await manager.broadcast({"type": "cart_update", "user_id": user.id})
     return citem
 
 
@@ -156,12 +166,11 @@ async def update_cart_item(
 async def delete_cart_item(
     item_id: int,
     db: AsyncSession = Depends(get_db),
-    user: db_models.User = Depends(get_current_user)
+    user: db_models.User = Depends(get_current_user),
 ):
-    res = await db.execute(
+    citem = (await db.execute(
         select(db_models.CartItem).where(db_models.CartItem.id == item_id)
-    )
-    citem = res.scalars().first()
+    )).scalars().first()
     if not citem:
         raise HTTPException(status_code=404, detail="Cart item not found")
     if citem.user_id != user.id:
@@ -169,30 +178,30 @@ async def delete_cart_item(
 
     await db.delete(citem)
     await db.commit()
+    await manager.broadcast({"type": "cart_update", "user_id": user.id})
     return {"status": "removed"}
 
 
-# Backward compatibility endpoints
+# Backward-compatible routes with strict ownership verification
 @router.post("/add")
 async def add_to_cart_compat(
     req: schemas.CartItemBase,
     db: AsyncSession = Depends(get_db),
-    user: db_models.User = Depends(get_current_user)
+    user: db_models.User = Depends(get_current_user),
 ):
-    item = await add_item_to_cart(req, db, user)
-    await manager.broadcast({
-        "type": "cart_update",
-        "user_id": user.id
-    })
-    return item
+    return await add_item_to_cart(req, db, user)
+
 
 @router.get("/{user_id}")
 async def get_cart_compat(
     user_id: int,
     db: AsyncSession = Depends(get_db),
-    user: db_models.User = Depends(get_current_user)
+    user: db_models.User = Depends(get_current_user),
 ):
+    if user.id != user_id:
+        raise HTTPException(status_code=403, detail="Access denied")
     return await get_my_cart(db, user)
+
 
 @router.post("/update/{user_id}")
 async def update_cart_by_user(
@@ -200,15 +209,21 @@ async def update_cart_by_user(
     product_id: int,
     quantity: int,
     db: AsyncSession = Depends(get_db),
-    user: db_models.User = Depends(get_current_user)
+    user: db_models.User = Depends(get_current_user),
 ):
+    if user.id != user_id:
+        raise HTTPException(status_code=403, detail="Access denied")
+
     res = await db.execute(
         select(db_models.CartItem)
         .options(
-            selectinload(db_models.CartItem.product),
-            selectinload(db_models.CartItem.variant)
+            selectinload(db_models.CartItem.product).selectinload(db_models.Product.variants),
+            selectinload(db_models.CartItem.variant),
         )
-        .where(db_models.CartItem.user_id == user.id, db_models.CartItem.product_id == product_id)
+        .where(
+            db_models.CartItem.user_id == user.id,
+            db_models.CartItem.product_id == product_id,
+        )
     )
     citem = res.scalars().first()
     if not citem:
@@ -220,7 +235,7 @@ async def update_cart_by_user(
         await manager.broadcast({"type": "cart_update", "user_id": user.id})
         return {"status": "removed"}
 
-    available_stock = citem.variant.stock if citem.variant else (citem.product.available_stock or citem.product.stock)
+    available_stock = _effective_stock(citem.product, citem.variant)
     if available_stock < quantity:
         raise HTTPException(status_code=400, detail=f"Only {available_stock} unit(s) available")
 
@@ -230,46 +245,50 @@ async def update_cart_by_user(
     await manager.broadcast({"type": "cart_update", "user_id": user.id})
     return citem
 
+
 @router.delete("/remove/{user_id}/{product_id}")
 async def remove_cart_by_user(
     user_id: int,
     product_id: int,
     db: AsyncSession = Depends(get_db),
-    user: db_models.User = Depends(get_current_user)
+    user: db_models.User = Depends(get_current_user),
 ):
-    res = await db.execute(
+    if user.id != user_id:
+        raise HTTPException(status_code=403, detail="Access denied")
+
+    citem = (await db.execute(
         select(db_models.CartItem).where(
             db_models.CartItem.user_id == user.id,
-            db_models.CartItem.product_id == product_id
+            db_models.CartItem.product_id == product_id,
         )
-    )
-    citem = res.scalars().first()
+    )).scalars().first()
     if citem:
         await db.delete(citem)
         await db.commit()
         await manager.broadcast({"type": "cart_update", "user_id": user.id})
     return {"status": "removed"}
 
+
 @router.post("/checkout/{user_id}")
 async def checkout_cart_by_user(
     user_id: int,
     address_id: Optional[int] = None,
     db: AsyncSession = Depends(get_db),
-    user: db_models.User = Depends(get_current_user)
+    user: db_models.User = Depends(get_current_user),
 ):
+    if user.id != user_id:
+        raise HTTPException(status_code=403, detail="Access denied")
+
     from .orders import create_order_from_cart
-    # If no address_id specified, find default or first user address
+
     if not address_id:
-        addr_res = await db.execute(
+        addrs = (await db.execute(
             select(db_models.Address).where(db_models.Address.user_id == user.id)
-        )
-        addrs = addr_res.scalars().all()
+        )).scalars().all()
         if not addrs:
             raise HTTPException(status_code=400, detail="Please add a shipping address first")
         def_addr = next((a for a in addrs if a.is_default), addrs[0])
         address_id = def_addr.id
 
-    order_req = schemas.OrderCreateRequest(address_id=address_id)
-    order = await create_order_from_cart(order_req, db, user)
+    order = await create_order_from_cart(schemas.OrderCreateRequest(address_id=address_id), db, user)
     return {"status": "success", "order_id": order.id, "order_number": order.order_number}
-

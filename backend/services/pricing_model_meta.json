@@ -1,0 +1,21 @@
+{
+  "version": "2.0.0",
+  "algorithm": "RandomForestRegressor",
+  "sklearn_version": "1.10.0",
+  "trained_at": "2026-12-30T09:41:05.605941+00:00",
+  "features": [
+    "clicks",
+    "views",
+    "stock",
+    "base_price"
+  ],
+  "bounds": {
+    "min_multiplier": 0.23,
+    "max_multiplier": 2.0
+  },
+  "metrics": {
+    "r2_holdout": 0.9964,
+    "mae_holdout": 0.0087
+  },
+  "samples": 15000
+}

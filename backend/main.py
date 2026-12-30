@@ -1,81 +1,110 @@
 import asyncio
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.middleware.cors import CORSMiddleware
-import redis.asyncio as redis
+import logging
+import time
 from contextlib import asynccontextmanager
 
-from .database import engine, Base, AsyncSessionLocal
-from .config import settings
-from .routers import auth, products, admin, user, cart, invoice, deals, seller, support
-from .services.websocket_manager import manager
-from .models import db_models
-from .services.pricing_engine import pricing_engine
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy.future import select
 
+from .config import settings
+from .core.exceptions import register_exception_handlers
+from .core.logging_config import configure_logging
+from .core.redis_client import redis_client
+from .database import AsyncSessionLocal, check_db_connection
+from .migrations import run_schema_migrations
+from .models import db_models
+from .routers import admin, auth, cart, deals, invoice, orders, products, referrals, seller, support, user
+from .services.pricing_engine import pricing_engine
+from .services.websocket_manager import manager
+
+configure_logging()
+logger = logging.getLogger(__name__)
+APP_START_TIME = time.monotonic()
+
+
 async def run_periodic_pricing_update():
+    interval = max(10, int(settings.PRICING_TICKER_INTERVAL_SECONDS))
     while True:
         try:
-            await asyncio.sleep(15)
+            await asyncio.sleep(interval)
             async with AsyncSessionLocal() as db:
-                result = await db.execute(select(db_models.Product))
-                products = result.scalars().all()
+                result = await db.execute(
+                    select(db_models.Product).where(db_models.Product.status == "approved")
+                )
+                all_products = result.scalars().all()
                 updates = []
-                for product in products:
+                for product in all_products:
+                    old_price = product.current_price
                     new_price = await pricing_engine.update_product_price(db, product)
-                    updates.append({"product_id": product.id, "new_price": new_price})
-                
+                    if new_price != old_price:
+                        updates.append({"product_id": product.id, "new_price": new_price})
+
                 try:
                     await db.commit()
                     if updates:
-                        await manager.broadcast({
-                            "type": "price_update",
-                            "updates": updates,
-                        })
-                except Exception as ce:
+                        await manager.broadcast({"type": "price_update", "updates": updates})
+                except Exception as exc:
                     await db.rollback()
+                    logger.warning("Pricing ticker commit failed: %s", exc)
         except asyncio.CancelledError:
+            logger.info("Pricing ticker shutting down cleanly.")
             break
-        except Exception as e:
-            print("Background pricing task error:", e)
+        except Exception as exc:
+            logger.warning("Background pricing task error: %s", exc)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup: Create tables
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-        
-    # Start continuous pricing ticker
-    task = asyncio.create_task(run_periodic_pricing_update())
-    
-    yield
-    
-    # Shutdown logic
-    task.cancel()
+    settings.validate_runtime()
+    await run_schema_migrations()
+
+    db_ok = await check_db_connection()
+    redis_ok = await redis_client.ping()
+    logger.info(
+        "FluxCart startup | env=%s db=%s redis=%s ml_model=%s",
+        settings.ENVIRONMENT,
+        "ok" if db_ok else "down",
+        "ok" if redis_ok else "unavailable (fallback active)",
+        "loaded" if pricing_engine.model is not None else "fallback",
+    )
+
+    task = None
+    if settings.PRICING_TICKER_ENABLED:
+        task = asyncio.create_task(run_periodic_pricing_update())
+
+    try:
+        yield
+    finally:
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        await redis_client.close()
+        logger.info("FluxCart shutdown complete.")
 
 
 app = FastAPI(
     title="FluxCart API",
-    description="E-Commerce API",
-    version="1.0.0",
-    lifespan=lifespan
+    description="Production-hardened e-commerce marketplace & dynamic pricing API",
+    version="2.0.0",
+    lifespan=lifespan,
 )
 
-# CORS Middleware
+register_exception_handlers(app)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",
-        "http://127.0.0.1:3000"
-    ],
+    allow_origins=settings.cors_origins_list,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-from .routers import auth, products, admin, user, cart, invoice, deals, seller, support, orders
-
-# Include Routers
+# Register API routers
 app.include_router(auth.router)
 app.include_router(products.router)
 app.include_router(products.categories_router)
@@ -88,7 +117,7 @@ app.include_router(invoice.router)
 app.include_router(deals.router)
 app.include_router(seller.router)
 app.include_router(support.router)
-
+app.include_router(referrals.router)
 
 
 @app.websocket("/ws")
@@ -96,11 +125,43 @@ async def websocket_endpoint(websocket: WebSocket):
     await manager.connect(websocket)
     try:
         while True:
-            await websocket.receive_text()
+            msg = await websocket.receive_text()
+            if msg == "ping":
+                await websocket.send_text("pong")
     except WebSocketDisconnect:
+        manager.disconnect(websocket)
+    except Exception:
         manager.disconnect(websocket)
 
 
 @app.get("/")
 async def root():
-    return {"message": "Welcome to FluxCart E-Commerce Engine API"}
+    return {"service": "FluxCart API", "version": "2.0.0", "status": "ok"}
+
+
+@app.get("/health")
+async def health_check():
+    db_ok = await check_db_connection()
+    redis_ok = await redis_client.ping()
+    payload = {
+        "status": "healthy" if db_ok else "unhealthy",
+        "version": "2.0.0",
+        "environment": settings.ENVIRONMENT,
+        "uptime_seconds": round(time.monotonic() - APP_START_TIME, 1),
+        "components": {
+            "database": "up" if db_ok else "down",
+            "redis": "up" if redis_ok else "degraded_fallback",
+            "pricing_engine": pricing_engine.get_health(),
+            "websockets_connected": len(manager.active_connections),
+            "google_oauth_configured": bool(settings.GOOGLE_CLIENT_ID),
+        },
+    }
+    return JSONResponse(status_code=200 if db_ok else 503, content=payload)
+
+
+@app.get("/health/ready")
+async def readiness_check():
+    db_ok = await check_db_connection()
+    if not db_ok:
+        return JSONResponse(status_code=503, content={"ready": False, "database": "down"})
+    return {"ready": True, "database": "up"}
